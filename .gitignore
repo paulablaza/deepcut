@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+test/*.mp4
+test/*.wav
+test/*.json
+test/*.txt
