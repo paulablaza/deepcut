@@ -1,4 +1,5 @@
 __pycache__/
+.pi-subagents/
 *.pyc
 *.pyo
 .DS_Store
@@ -6,4 +7,5 @@ Thumbs.db
 test/*.mp4
 test/*.wav
 test/*.json
+!test/fixture-transcript.json
 test/*.txt

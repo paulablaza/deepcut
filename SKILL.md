@@ -1,191 +1,243 @@
 ---
 name: deepcut
 description: >
-  Remove silence, stutters, false starts, and dead air from video recordings
-  using Deepgram transcription and semantic analysis. Use when editing raw
-  screen recordings, tutorials, or walkthroughs. Semantic-only approach:
-  AI reviewer identifies cuts, oracle verifies, zero mechanical gap detection.
+  Auto-edit a solo screen recording, tutorial, or walkthrough with Deepgram
+  word-level timestamps. Use hybrid hard cuts to remove dead air, reviewed false
+  starts, repeated takes, and tiny fragments, then re-scan the finished export
+  with Deepgram before delivery.
 license: MIT
 metadata:
   author: Paul Martin Ablaza
-  version: "1.1.0"
+  version: "1.2.0"
 compatibility: >
-  Requires Deepgram API key, FFmpeg, and Python 3.
+  Requires a Deepgram API key, FFmpeg, and Python 3.
 ---
 
-# Deepcut
+# DeepCut
 
-Semantic-only pipeline: Deepgram transcription → reviewer subagent identifies cuts → oracle subagent verifies → tighten all inter-utterance gaps → segment render → concat → export.
+DeepCut is a **hybrid hard-cut** pipeline:
 
-**What to expect:** You give it a raw screen recording, it gives back a clean edit. Typical results: 40-60% of footage is dead air + retakes. A 20-minute recording usually becomes 8-12 minutes. Cost: ~$0.08 per 10 minutes of audio (Deepgram pricing).
-
-## Setup
-
-Before running the pipeline, verify these are available. If not, help the user set them up.
-
-### 1. Deepgram API key
-
-Check: `echo $DEEPGRAM_API_KEY`
-
-If missing, walk the user through:
-1. Go to [deepgram.com](https://deepgram.com) and create an account
-2. Free tier includes $200 in credits, that's ~250 hours of transcription
-3. Create an API key in the dashboard
-4. Set it: `export DEEPGRAM_API_KEY="their-key-here"`
-
-### 2. FFmpeg
-
-Check: `ffmpeg -version`
-
-If missing:
-- Windows: `winget install ffmpeg` or download from [ffmpeg.org](https://ffmpeg.org/download.html)
-- Mac: `brew install ffmpeg`
-- Linux: `apt install ffmpeg` or equivalent
-
-### 3. Python 3
-
-Check: `python --version` (or `python3 --version`)
-
-Should already be installed on most systems.
-
-## Pipeline
-
-Ask the user for:
-1. **Video file path** - where is the raw recording?
-2. **Output location** - where should the final edit go? Default: a folder next to the video (e.g., `video-name-deepcut/`)
-
-- [ ] Step 1: Extract audio to WAV
-- [ ] Step 2: Transcribe with Deepgram
-- [ ] Step 3: Generate utterance dump
-- [ ] Step 4: Reviewer subagent (identify cuts)
-- [ ] Step 5: Oracle subagent (second-pass review)
-- [ ] Step 6: Build keep list (semantic-only, zero dead air)
-- [ ] Step 7: Render segments + concat
-- [ ] Step 8: Verify
-
-### Step 1: Extract audio
-
-```bash
-ffmpeg -y -i "input.mkv" -vn -acodec pcm_s16le -ar 16000 -ac 1 audio.wav
+```text
+Raw video
+  -> Deepgram raw transcript
+  -> word-gap map + semantic review
+  -> strict keep map
+  -> one direct FFmpeg timeline render
+  -> decode and waveform QA
+  -> Deepgram final transcript
+  -> final semantic QA
 ```
 
-### Step 2: Transcribe with Deepgram
+The primary editor is Deepgram word-level timing plus reviewed semantic decisions. FFmpeg renders the timeline. Waveform silence detection is only a quality check after rendering.
+
+## Editing contract
+
+Default mode is `hybrid-conservative`:
+
+- Split at Deepgram word gaps greater than `0.30s`.
+- Use only `0.02s` padding around a word boundary.
+- Use direct jump cuts. Do not add fades between every segment.
+- Remove semantic speech only when it is clearly a false start, loop, repeated take, dangling clause, or micro-fragment.
+- Drop standalone fragments below `1.20s` unless they contain a product name, tool name, or necessary list item.
+- Never bridge across a cut to preserve a tiny fragment.
+- Never allow duplicate, overlapping, or out-of-order source windows.
+- Always re-transcribe the finished export with Deepgram and review it before delivery.
+
+The target is fast, straight cuts. Do not leave polite pauses, soft fades, or tiny twitchy fragments that make the edit feel awkward.
+
+## Modes
+
+These are editing policies, not CLI `--mode` flags. For `word-only`, pass `--keep-micro-fragments` to the map builder.
+
+| Mode | Rule |
+| --- | --- |
+| `hybrid-conservative` | Default. Word gaps plus high-confidence semantic cuts. |
+| `word-only` | No semantic speech removal. Use word gaps, hard cuts, loop safety, final re-scan, and `--keep-micro-fragments`. |
+| `aggressive-semantic` | Use when the recording has heavy retakes. Apply only reviewer-approved semantic cuts, then final re-scan. |
+
+Ask for a mode only when the user has not made their preference clear. If they ask for a tight auto-edit, use `hybrid-conservative`.
+
+## Prerequisites
+
+Check without exposing secrets:
 
 ```bash
-curl -s -X POST "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&language=en&utterances=true&filler_words=true" \
+ffmpeg -version
+python --version
+```
+
+Require a Deepgram API key from `DEEPGRAM_API_KEY` or another user-approved secret source. Do not print, commit, or log the key.
+
+## 1. Inspect the source
+
+Get the input path and output directory. Confirm the actual input before cutting:
+
+```bash
+ffprobe -v error \
+  -show_entries format=duration,size:stream=codec_type,codec_name,width,height,r_frame_rate \
+  -of json "input.mkv"
+```
+
+Create `scratch/` beside the output. Keep the raw source untouched.
+
+## 2. Extract and transcribe the raw audio
+
+```bash
+ffmpeg -y -i "input.mkv" -vn -acodec pcm_s16le -ar 16000 -ac 1 scratch/audio.wav
+
+curl -sS --fail-with-body -X POST \
+  "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&language=en&utterances=true&filler_words=true" \
   -H "Authorization: Token $DEEPGRAM_API_KEY" \
   -H "Content-Type: audio/wav" \
-  --data-binary @audio.wav -o transcript.json
+  --data-binary @scratch/audio.wav \
+  -o scratch/transcript.json
 ```
 
-**Gotcha:** Use `--data-binary`, never `-d` (corrupts audio on Windows). If curl exits 55 (upload died), compress first with `ffmpeg -i audio.wav -c:a libmp3lame -b:a 64k audio.mp3` and retry with `Content-Type: audio/mpeg`.
+Use `--data-binary`, never `-d`. If the WAV upload fails with curl error 55, encode a 64k mono MP3 and retry with `Content-Type: audio/mpeg`.
 
-### Step 3: Generate utterance dump
+Confirm the Deepgram metadata duration roughly matches `ffprobe` before creating cuts.
 
-Parse `transcript.json` and write `utterances_dump.txt`:
+## 3. Build the raw word-gap candidates
 
-```python
-import json
-with open('transcript.json') as f:
-    data = json.load(f)
-utterances = data['results']['utterances']
-with open('utterances_dump.txt', 'w') as out:
-    for u in utterances:
-        mins = int(u['start'] // 60)
-        secs = u['start'] % 60
-        mine = int(u['end'] // 60)
-        sece = u['end'] % 60
-        out.write(f'[{mins:02d}:{secs:05.2f} - {mine:02d}:{sece:05.2f}] {u["transcript"]}\n')
+Use `scripts/build_hard_cuts.py` after semantic review, or inspect the word timestamps yourself.
+
+Rules:
+
+- A word gap over `0.30s` is a candidate source cut.
+- Boundary padding is `0.02s`, not a fade.
+- Do not use FFmpeg waveform silence removal to create the initial map.
+- Treat Deepgram timings as word-safe boundaries, not a reason to cut inside a word.
+- Do not force every short word or sentence to survive. A standalone fragment below `1.20s` should disappear unless it is a protected product name, tool name, or required list item.
+
+Write an utterance dump with line number, start, end, and transcript text for review.
+
+## 4. Review semantic cuts
+
+Review every utterance. A reviewer or second pass should return timestamped JSON candidates:
+
+```json
+[
+  {
+    "start": 42.18,
+    "end": 45.06,
+    "reason": "Abandoned first take replaced by the clean restart."
+  }
+]
 ```
 
-### Step 4: Reviewer subagent (DON'T SKIP)
+Cut:
 
-Launch a reviewer subagent to scan all utterances:
+- Clear repeated takes, keep the clean later take
+- Abandoned sentence starts and dangling clauses
+- A duplicated word or stammer cluster when the sentence remains natural
+- Replayed demo audio that genuinely feels like an accidental loop
+- Single-word or tiny filler fragments that create a twitchy transition
 
-**Goal:** Identify every utterance to REMOVE (false starts, repeats, fragments, dead air).
+Keep:
 
-**Rules:**
-| What to cut | What to keep |
-|-------------|--------------|
-| False starts (abandoned sentences) | Personality reactions, humor |
-| Repeated phrases (same idea twice) | Natural speech flow (uh, like) |
-| Single-word fragments (stammers) | Product name introductions |
-| Stammer clusters (multiple attempts) | Genuine corrections in same sentence |
+- Product and tool introductions
+- Useful demonstrations and screen-work context
+- Natural personality, humor, or an honest reaction
+- A repeated phrase when it appears in two distinct demonstrations
+- A pause that is needed to understand on-screen work
 
-**Output:** JSON with `remove` array (line, start, end, reason) and `tighten_gaps` array (after_line, gap_seconds).
+If meaning is uncertain, keep it. Do not let a reviewer turn the video into sterile AI speech.
 
-### Step 5: Oracle subagent (DON'T SKIP)
-
-Second-guess the reviewer's decisions:
-
-**Check for:**
-- Over-cuts (content wrongly flagged for removal)
-- Missed cuts (false starts the reviewer missed)
-- Gap accuracy (some gaps are screen recording content, not dead air)
-
-**Output:** JSON with `rescues` (should keep), `add_cuts` (should remove), `approved_removals`.
-
-### Step 6: Build keep list
-
-Remove flagged utterances, tighten all inter-utterance gaps:
-
-```python
-# For each kept utterance:
-# - If gap to next utterance > 0.3s: cut (start new keep)
-# - If gap < 0.3s: merge into current keep
-# - Trim opening silence (start from first utterance)
-# - Result: zero dead air, continuous speech
-```
-
-### Step 7: Render
-
-Never use `select/aselect` filter chains or `-c copy` extraction (keyframe drift). Per keep segment:
+## 5. Build a strict keep map
 
 ```bash
-ffmpeg -y -ss <start> -i "input.mkv" -t <dur> \
-  -c:v libx264 -crf 21 -preset veryfast -pix_fmt yuv420p \
-  -c:a aac -b:a 160k \
-  -af "afade=t=in:st=0:d=0.04,afade=t=out:st=<dur-0.04>:d=0.04" \
-  -avoid_negative_ts make_zero seg_NNN.mp4
+python scripts/build_hard_cuts.py \
+  --transcript scratch/transcript.json \
+  --semantic-cuts scratch/semantic-cuts.json \
+  --output-dir scratch/cut-map
 ```
 
-**Gotcha:** `-ss` BEFORE `-i` (fast seek). The 0.04s fades kill audio pops at joins.
+The map builder must produce:
 
-Then concat: `ffmpeg -y -f concat -safe 0 -i concat.txt -c copy final.mp4` (absolute paths in concat.txt).
+```text
+scratch/cut-map/
+  keeps_final.json
+  cuts_final.json
+  semantic_cuts_applied.json
+  dropped_fragments.json
+```
 
-### Step 8: Verify
+Require all of these before rendering:
+
+- Strictly increasing source windows
+- Zero overlap
+- Zero duplicate windows
+- No non-protected standalone fragment below `1.20s`
+
+## 6. Render one direct hard-cut timeline
+
+Do not render hundreds of MP4 files with per-segment audio fades and then concat them. That can add AAC or frame padding at every join.
+
+Render all keep windows in one FFmpeg filter graph instead:
 
 ```bash
-ffprobe -v error -show_entries format=duration,size -of json final.mp4
-ffmpeg -v error -i final.mp4 -f null -
+python scripts/render_direct_timeline.py \
+  --input "input.mkv" \
+  --keeps scratch/cut-map/keeps_final.json \
+  --output export/final.mp4
 ```
 
-Require: decode exit 0, duration matches sum of keeps.
+The renderer uses `trim` and `atrim`, resets each retained window to zero, then concatenates video and audio on separate tracks. This prevents video-frame timing from padding audio at each join. It produces direct cuts with no fade layer.
 
-## Free chapters
+Never use `select/aselect`, `silenceremove`, or stream-copy extraction as the primary render method.
 
-Map source→output time by summing kept duration before each chapter beat (pick beats from utterance dump). Write `chapters.txt`.
+## 7. Validate the first export
 
-## Gotchas
+```bash
+ffprobe -v error -show_entries format=duration,size -of json export/final.mp4
+ffmpeg -v error -i export/final.mp4 -f null -
+ffmpeg -hide_banner -i export/final.mp4 \
+  -af "silencedetect=noise=-38dB:d=1.0" -f null -
+```
 
-- **No mechanical cuts**, they create stutters and ugly transitions. Always semantic-only.
-- **Always run reviewer + oracle**, fresh subagents every time, never skip the second pass.
-- **Deepgram accuracy**, product names get misheard. Verify key terms.
-- **`--data-binary` not `-d`**, `-d` corrupts binary audio on Windows.
+Require decode exit code 0. Any waveform silence longer than one second must be inspected. Do not cut a quiet word just because a loose threshold labels it silence.
 
-## Results
+## 8. Mandatory final Deepgram re-scan
 
-| Video | Raw | Final | Cut % | Approach |
-|-------|-----|-------|-------|----------|
-| Tutorial A | 48:00 | 20:12 | 58% | Semantic-only v1.1.0 |
-| Tutorial B | 9:26 | 3:03 | 67% | Semantic-only v1.1.0 |
-| Tutorial C | 14:43 | 3:51 | 74% | Semantic-only v1.1.0 |
-| Tutorial D | 19:46 | 10:58 | 43% | Semantic-only v1.1.0 |
-| FreeBuff | 20:31 | 9:04 | 55% | **Semantic only** |
+This step is required, not optional.
 
-Typical: 40-60% of raw footage is dead air + retakes.
+```bash
+ffmpeg -y -i export/final.mp4 -vn -acodec pcm_s16le -ar 16000 -ac 1 scratch/final-audio.wav
 
-## Related skills
+curl -sS --fail-with-body -X POST \
+  "https://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&language=en&utterances=true&filler_words=true" \
+  -H "Authorization: Token $DEEPGRAM_API_KEY" \
+  -H "Content-Type: audio/wav" \
+  --data-binary @scratch/final-audio.wav \
+  -o scratch/final-transcript.json
+```
 
-- **deepclip**, find and cut highlights or best moments from long videos
-- **deepcaption**, add styled captions or subtitles to existing videos
+Audit the final transcript for:
+
+- Surviving false starts and dangling clauses
+- Repeated speech that feels like a loop
+- Repeated words or stammer clusters
+- Awkward direct joins
+- Tiny orphan fragments
+
+A final transcript can report 0.3 to 0.9 second natural speech pacing gaps. Do not blindly remove them. Use this pass to find semantic defects, then check any candidate against the video.
+
+If high-confidence issues remain, update the semantic cut list and render one corrective direct-timeline pass. Re-run decode, waveform, and Deepgram checks after that pass.
+
+## Deliverables
+
+```text
+export/
+  <video>-autocut.mp4
+  cut-notes.md
+  transcript-raw.json
+  transcript-final.json
+  final-transcript.md
+  chapters.txt
+```
+
+Keep intermediate WAVs, cut maps, and filter scripts inside `scratch/`.
+
+## Writing style
+
+Use plain, human writing in documentation, examples, release notes, and user-facing copy. Do not use em dashes.

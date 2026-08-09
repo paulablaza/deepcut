@@ -1,0 +1,18 @@
+{
+  "metadata": {"duration": 8.0},
+  "results": {
+    "channels": [{
+      "alternatives": [{
+        "words": [
+          {"word": "hello", "punctuated_word": "Hello", "start": 0.20, "end": 0.60},
+          {"word": "there", "punctuated_word": "there.", "start": 0.60, "end": 1.00},
+          {"word": "okay", "punctuated_word": "Okay.", "start": 2.10, "end": 2.55},
+          {"word": "deepcut", "punctuated_word": "DeepCut", "start": 3.60, "end": 4.10},
+          {"word": "works", "punctuated_word": "works.", "start": 4.10, "end": 4.60},
+          {"word": "done", "punctuated_word": "Done.", "start": 6.30, "end": 6.80}
+        ]
+      }]
+    }],
+    "utterances": []
+  }
+}

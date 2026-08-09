@@ -1,20 +1,20 @@
 # deepcut
 
-[![skills.sh](https://skills.sh/paulablaza/deepcut/badge)](https://skills.sh/paulablaza/deepcut)
+Tighten a screen recording with Deepgram word timestamps, reviewed semantic cuts, and a final Deepgram quality pass.
 
-Remove silence, stutters, false starts, and dead air from video recordings using Deepgram transcription. Semantic-only pipeline, no mechanical gap detection. One-shot pipeline, no manual editing needed.
+DeepCut is for tutorials, walkthroughs, demos, and solo screen recordings. It removes dead air, false starts, repeated takes, and tiny abandoned fragments without treating FFmpeg waveform silence removal as the editor.
 
 ## What it does
 
-Feed it a raw screen recording, get back a clean edit. It uses an AI reviewer to identify what to cut:
+- Cuts word-level gaps over `0.30s` by default
+- Keeps only `0.02s` of word-safe boundary room for a true hard-cut feel
+- Removes reviewed false starts, repeats, loops, and abandoned phrases
+- Drops micro-fragments below `1.20s`, unless they contain a protected product or tool name
+- Rejects duplicate or overlapping source windows so output cannot loop
+- Renders one direct FFmpeg timeline, with no per-segment fades or render-then-concat packet padding
+- Re-transcribes the finished video with Deepgram before calling the edit done
 
-- **False starts**, sentences started but abandoned or restarted
-- **Repeated phrases**, same idea said twice, keeps the better version
-- **Fragments**, single-word stammers with no content
-- **Dead air**, all pauses between spoken segments tightened to zero
-- **Stammer clusters**, multiple attempts before getting it right
-
-**No mechanical gap detection.** Basic silence removers create ugly stutters and cut mid-word. Deepcut uses semantic analysis to understand what you said and cut like a human editor would.
+The output is intentionally a straight jump-cut. It should feel quick and clean, not softened by fades or left with tiny visual twitches.
 
 ## Install
 
@@ -22,55 +22,106 @@ Feed it a raw screen recording, get back a clean edit. It uses an AI reviewer to
 npx skills add paulablaza/deepcut
 ```
 
-Works with Claude Code, Cursor, Codex, Copilot, Cline, Pi, Hermes Agent, and 70+ other agents.
+Works with Claude Code, Cursor, Codex, Copilot, Cline, Pi, Hermes Agent, and other skill-compatible agents.
 
 ## Setup
 
-You'll need:
-- **Deepgram API key** - free at [deepgram.com](https://deepgram.com) (free tier: $200 credits, ~250 hours)
-- **FFmpeg** - download at [ffmpeg.org](https://ffmpeg.org/download.html)
-- **Python 3** - should already be installed
+You need:
+
+- A Deepgram API key
+- FFmpeg on your PATH
+- Python 3
 
 ```bash
 export DEEPGRAM_API_KEY="your-key-here"
 ```
 
-The agent will walk you through this if anything's missing.
+## Editing modes
 
-## Usage
+These are editing policies for the agent. They are not CLI `--mode` flags. For `word-only`, pass `--keep-micro-fragments` to the map builder.
 
-Once installed, just tell your agent:
+| Mode | Use it for | Behavior |
+| --- | --- | --- |
+| `hybrid-conservative` | Default tutorials and demos | Word gaps plus only high-confidence semantic cuts |
+| `word-only` | You want every spoken word kept | Word-gap cuts, no semantic speech removals, and `--keep-micro-fragments` |
+| `aggressive-semantic` | Heavy retakes or rough recordings | Reviewer-approved false-start and repeated-take cleanup, then final re-scan |
 
-> "Edit this video with deepcut" or "Remove the silence and stutters from my recording"
+## Pipeline
 
-The agent will follow the SKILL.md instructions to run the full pipeline.
+1. Extract mono WAV audio.
+2. Transcribe the raw video with Deepgram word timestamps.
+3. Build word-gap candidates at `0.30s` with `0.02s` boundary padding.
+4. Review semantic candidates. Cut only clear loops, false starts, repeated takes, dangling phrases, and micro-fragments.
+5. Build a strict source-ordered keep map with `scripts/build_hard_cuts.py`.
+6. Render the keep map in one FFmpeg direct timeline with `scripts/render_direct_timeline.py`.
+7. Decode-check and waveform-check the export.
+8. Re-transcribe the final MP4 with Deepgram.
+9. Review the final transcript for surviving false starts, repeats, or bad joins. Apply one corrective hard-cut pass if the findings are clear.
 
-## How it works
+The second Deepgram scan is mandatory. The raw transcript finds source gaps. The final transcript finds mistakes introduced or exposed by the actual edit.
 
-1. Extract audio → transcribe with Deepgram
-2. **Reviewer subagent** scans transcript for false starts, repeats, fragments
-3. **Oracle subagent** second-guesses the reviewer (catches over-cuts and missed cuts)
-4. Build keep list: remove flagged utterances, tighten all inter-utterance gaps
-5. Render segments with audio fades → concat
-6. Bonus: free YouTube chapter timestamps
+## Scripts
+
+Build a keep map from Deepgram output and a reviewer-approved semantic cut list:
+
+```bash
+python scripts/build_hard_cuts.py \
+  --transcript scratch/transcript.json \
+  --semantic-cuts scratch/semantic-cuts.json \
+  --output-dir scratch/cut-map
+```
+
+Render that map as a direct hard-cut timeline. Audio and video are concatenated independently, so a video-frame boundary cannot add audio padding at every join:
+
+```bash
+python scripts/render_direct_timeline.py \
+  --input raw.mkv \
+  --keeps scratch/cut-map/keeps_final.json \
+  --output export/final.mp4
+```
+
+The semantic cut file is a JSON array:
+
+```json
+[
+  {
+    "start": 42.18,
+    "end": 45.06,
+    "reason": "Abandoned first take replaced by the clean restart."
+  }
+]
+```
+
+## Quality gates
+
+Before delivery, require all of these:
+
+- Source keep windows are strictly increasing
+- No duplicate or overlapping source windows
+- No non-protected standalone fragment below `1.20s`
+- `ffmpeg -v error -i final.mp4 -f null -` exits successfully
+- Waveform QA finds no silence over one second
+- A final Deepgram transcript has been reviewed for remaining false starts and repeated speech
+
+Do not use `silenceremove`, `select/aselect`, or blind waveform silence removal as the primary edit. Waveform analysis is a post-render QA tool only.
+
+## Writing style
+
+Use simple, human writing. Do not use em dashes in DeepCut documentation, examples, release notes, or user-facing copy.
 
 ## Results
 
-| Video | Raw | Final | Cut % | Notes |
-|-------|-----|-------|-------|-------|
-| Tutorial A | 48:00 | 20:12 | 58% | First pipeline |
-| Tutorial B | 9:26 | 3:03 | 67% | Short tutorial |
-| Tutorial C | 14:43 | 3:51 | 74% | Heavy retakes |
-| Tutorial D | 19:46 | 10:58 | 43% | Screen recording |
-| FreeBuff | 20:31 | 9:04 | 55% | Semantic-only |
-
-Typical: 40-60% of raw footage is dead air + retakes.
+| Video | Raw | Final | Cut % | Method |
+| --- | --- | --- | --- | --- |
+| FreeBuff | 20:31 | 9:04 | 55% | Early semantic-only pass |
+| Auto-edit AI | 33:07 | 18:04 | 45% | Hybrid hard cuts, direct timeline, final Deepgram re-scan |
 
 ## License
 
-MIT - (c) 2026 Paul Martin Ablaza
+MIT, copyright 2026 Paul Martin Ablaza.
 
 ## Version history
 
-- **1.1.0** - Semantic-only approach (no mechanical cuts). Reviewer+oracle always runs. Zero dead air.
-- **1.0.0** - Initial release (mechanical + semantic)
+- **1.2.0**: Hybrid hard-cut pipeline. Word-level gaps, `0.02s` safety margin, micro-fragment guard, direct timeline render, loop protection, and mandatory final Deepgram re-scan.
+- **1.1.0**: Semantic-only approach.
+- **1.0.0**: Mechanical plus semantic prototype.
